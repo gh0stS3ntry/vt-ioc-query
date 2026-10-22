@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
 ╔══════════════════════════════════════════════════════════════════════════════╗
-║                       VirusTotal IOC Query Script                            ║
+║              DFIR – VirusTotal IOC Enrichment Script                        ║
 ║   Supported IOC types: IPv4/IPv6 (public only), Domain, URL, Hash           ║
 ║   Output:  Per-type CSV files in the specified output directory              ║
 ║                                                                              ║
@@ -43,6 +43,18 @@ VT_API_BASE      = "https://www.virustotal.com/api/v3"
 DEFAULT_WORKERS  = 10    # concurrent threads; free-tier = 4 req/min → set to 4 if on free tier
 REQUEST_TIMEOUT  = 30    # seconds per HTTP request
 REL_PAGE_LIMIT   = 40    # max items fetched per relationship page (VT max = 40)
+
+# Leaf-certificate subject names treated as "signed by Microsoft".
+# Matched case-insensitively and EXACTLY against the first (leaf) entry of
+# VT's signature_info.signers chain - a substring match would let look-alike
+# names such as "Microsoft Updates Ltd" through.  Extend as needed.
+MS_SIGNER_ALLOWLIST = frozenset({
+    "microsoft corporation",
+    "microsoft windows",
+    "microsoft windows publisher",
+    "microsoft windows hardware compatibility publisher",
+    "microsoft windows early launch anti-malware publisher",
+})
 
 # ─── IOC type constants ───────────────────────────────────────────────────────
 T_IP     = "ip"
@@ -97,7 +109,11 @@ class URLResult:
 @dataclass
 class HashResult:
     ioc:                  str
-    vt_verdict:           str = "N/A"
+    vt_verdict:           str = "N/A"   # Good / Bad (after Microsoft-signed override)
+    vt_vendor_verdict:    str = "N/A"   # raw vendor-based Good / Bad (before override)
+    vt_ms_signed:         str = "No"    # Yes if validly signed by an allow-listed MS signer
+    vt_signature_status:  str = "N/A"   # VT signature_info.verified (Signed / Unsigned / ...)
+    vt_signer:            str = "N/A"   # leaf signer name
     vt_malicious_count:   int = 0
     vt_name:              str = "N/A"
     vt_type_description:  str = "N/A"
@@ -114,7 +130,9 @@ DOMAIN_FIELDS = ["ioc", "vt_verdict", "vt_malicious_count", "vt_suspicious_count
                  "vt_categories", "vt_registrar", "vt_creation_date", "error"]
 URL_FIELDS    = ["ioc", "vt_verdict", "vt_malicious_count", "vt_suspicious_count",
                  "vt_final_url", "vt_title", "error"]
-HASH_FIELDS   = ["ioc", "vt_verdict", "vt_malicious_count", "vt_name",
+HASH_FIELDS   = ["ioc", "vt_verdict", "vt_vendor_verdict", "vt_ms_signed",
+                 "vt_signature_status", "vt_signer",
+                 "vt_malicious_count", "vt_name",
                  "vt_type_description", "vt_size_bytes", "vt_first_seen",
                  "vt_sha256", "error"]
 
@@ -216,6 +234,28 @@ class VTClient:
             )
         except Exception:
             return 0   # relationship unavailable – degrade gracefully
+
+    @staticmethod
+    def _microsoft_signature(attrs: dict) -> tuple[bool, str, str]:
+        """
+        Inspect VT's signature_info block.
+
+        Returns (is_ms_signed, verified_status, leaf_signer).
+        is_ms_signed is True only when BOTH hold:
+          1. signature_info.verified == "Signed"  (valid signature; expired,
+             revoked, invalid or unsigned files never qualify), and
+          2. the leaf signer (first entry of the ';'-separated signers chain)
+             exactly matches MS_SIGNER_ALLOWLIST (case-insensitive).
+        """
+        sig      = attrs.get("signature_info") or {}
+        verified = str(sig.get("verified") or "N/A")
+        signers  = str(sig.get("signers") or "")
+        leaf     = signers.split(";", 1)[0].strip()
+        is_ms    = (
+            verified.lower() == "signed"
+            and leaf.lower() in MS_SIGNER_ALLOWLIST
+        )
+        return is_ms, verified, leaf or "N/A"
 
     @staticmethod
     def _ts_to_date(timestamp) -> str:
@@ -324,8 +364,15 @@ class VTClient:
 
             malicious = stats.get("malicious", 0)
 
-            result.vt_verdict         = "Bad" if malicious > 0 else "Good"
-            result.vt_malicious_count = malicious
+            is_ms, sig_status, signer = self._microsoft_signature(attrs)
+
+            result.vt_vendor_verdict   = "Bad" if malicious > 0 else "Good"
+            # Microsoft-signed override: ignore vendor detections entirely.
+            result.vt_verdict          = "Good" if is_ms else result.vt_vendor_verdict
+            result.vt_ms_signed        = "Yes" if is_ms else "No"
+            result.vt_signature_status = sig_status
+            result.vt_signer           = signer
+            result.vt_malicious_count  = malicious   # raw count, never altered
             result.vt_name            = (
                 attrs.get("meaningful_name")
                 or next(iter(attrs.get("names", [])), "N/A")
@@ -370,7 +417,7 @@ def build_parser() -> argparse.ArgumentParser:
         prog="vt_ioc_query.py",
         description=(
             "Query IOCs (IP / Domain / URL / Hash) against VirusTotal v3 API "
-            "and export results to per-type CSV files."
+            "and export enriched results to per-type CSV files."
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog=r"""

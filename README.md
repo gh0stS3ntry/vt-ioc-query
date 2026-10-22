@@ -1,7 +1,7 @@
 # vt_ioc_query.py
 
-> **VirusTotal IOC Query Tool**  
-> Bulk-query IPs, domains, URLs, and file hashes against the VirusTotal v3 API and export results to per-type CSV files.
+> **DFIR · VirusTotal IOC Enrichment Tool**  
+> Bulk-query IPs, domains, URLs, and file hashes against the VirusTotal v3 API and export enriched results to per-type CSV files.
 
 ---
 
@@ -17,18 +17,20 @@
 8. [Output Format](#output-format)
 9. [IOC Classification Logic](#ioc-classification-logic)
 10. [IP Address Filtering](#ip-address-filtering)
-11. [Rate Limiting](#rate-limiting)
-12. [Complexity Analysis](#complexity-analysis)
-13. [Troubleshooting](#troubleshooting)
+11. [Hash Verdict: Microsoft-Signed Override](#hash-verdict-microsoft-signed-override)
+12. [Rate Limiting](#rate-limiting)
+13. [Complexity Analysis](#complexity-analysis)
+14. [Troubleshooting](#troubleshooting)
 
 ---
 
 ## Overview
 
-`vt_ioc_query.py` is a script designed to query IOCs against VirusTotal efficiently. Given a list of indicators of compromise (IOCs), the script will:
+`vt_ioc_query.py` is a command-line enrichment script designed for DFIR (Digital Forensics and Incident Response) workflows. Given a list of indicators of compromise (IOCs), the script will:
 
 - **Classify** each IOC into one of four types: IP, Domain, URL, or Hash (MD5 / SHA-1 / SHA-256 / SHA-512)
 - **Skip** non-routable IP addresses (private, loopback, link-local, multicast, reserved) automatically — no VT quota is wasted on them
+- **Override** the hash verdict to `Good` when the binary carries a valid Microsoft signature, regardless of vendor detections (see [Hash Verdict: Microsoft-Signed Override](#hash-verdict-microsoft-signed-override))
 - **Deduplicate** all IOCs before querying — each unique indicator is queried exactly once
 - **Query** the VirusTotal v3 API concurrently using a configurable thread pool
 - **Export** results to separate CSV files per IOC type
@@ -230,8 +232,12 @@ On completion, up to four CSV files are written to the output directory. A file 
 | Column | Description |
 |---|---|
 | `ioc` | The submitted hash (MD5 / SHA-1 / SHA-256 / SHA-512) |
-| `vt_verdict` | `Good` / `Bad` |
-| `vt_malicious_count` | Number of AV engines that detected the file as malicious |
+| `vt_verdict` | Final verdict, `Good` / `Bad`. `Good` if the file is validly signed by Microsoft (override), otherwise `Bad` if any vendor flagged it malicious, else `Good` |
+| `vt_vendor_verdict` | Raw vendor-based verdict *before* the Microsoft-signed override (`Bad` if any vendor flagged it malicious) |
+| `vt_ms_signed` | `Yes` if the override conditions were met, otherwise `No` |
+| `vt_signature_status` | VT's signature verification result (e.g. `Signed`, `Unsigned`, or an invalid-signature message); `N/A` if VT returned no signature data |
+| `vt_signer` | Leaf signer name from the certificate chain (e.g. `Microsoft Corporation`); `N/A` if none |
+| `vt_malicious_count` | Number of AV engines that detected the file as malicious (raw count, never altered by the override) |
 | `vt_name` | Most meaningful file name seen by VT |
 | `vt_type_description` | File type description (e.g. `PE32 executable`) |
 | `vt_size_bytes` | File size in bytes |
@@ -293,6 +299,45 @@ Skipped IOCs are reported in the console summary but do not consume any API quot
 
 ---
 
+## Hash Verdict: Microsoft-Signed Override
+
+For hashes, vendor detections are ignored and the verdict is forced to `Good` when VirusTotal reports the file as signed by Microsoft. Both conditions must hold:
+
+1. `signature_info.verified` is exactly `Signed` (a valid signature). Unsigned, invalid, expired, or revoked signatures never qualify.
+2. The **leaf** signer (the first entry of VT's `;`-separated signer chain) exactly matches an entry in the allowlist `MS_SIGNER_ALLOWLIST` (case-insensitive):
+   - `Microsoft Corporation`
+   - `Microsoft Windows`
+   - `Microsoft Windows Publisher`
+   - `Microsoft Windows Hardware Compatibility Publisher`
+   - `Microsoft Windows Early Launch Anti-malware Publisher`
+
+Matching is exact on the leaf rather than a substring search on the whole chain, so look-alike names (e.g. `Microsoft Updates Ltd`) and files where Microsoft only appears as an intermediate or root CA do **not** trigger the override.
+
+### Audit trail
+
+The override never destroys the original data. For every hash, the CSV keeps:
+
+| Column | Purpose |
+|---|---|
+| `vt_vendor_verdict` | What the verdict would have been without the override |
+| `vt_malicious_count` | Raw vendor detection count |
+| `vt_ms_signed` | Whether the override fired (`Yes` / `No`) |
+| `vt_signature_status`, `vt_signer` | The signature evidence the decision was based on |
+
+To list every verdict the override changed:
+
+```bash
+awk -F, 'NR>1 && $2=="Good" && $3=="Bad"' vt_results/hash_results.csv
+```
+
+### Caveats
+
+- **Signed by Microsoft does not mean harmless in context.** Legitimate Microsoft-signed binaries (LOLBins such as `certutil.exe`, `mshta.exe`, `rundll32.exe`, `msbuild.exe`) are routinely abused, and signed binaries are common targets for DLL sideloading. A `Good` verdict here means "authentic Microsoft file", not "benign behaviour". Use `vt_vendor_verdict` and your own telemetry when triaging.
+- The decision relies on the signature data VirusTotal has parsed. A hash VT has never seen returns `HTTP 404`, and no override is applied.
+- To widen or narrow what counts as Microsoft, edit `MS_SIGNER_ALLOWLIST` near the top of `vt_ioc_query.py`.
+
+---
+
 ## Rate Limiting
 
 VirusTotal enforces different rate limits depending on your subscription tier:
@@ -341,6 +386,12 @@ The dominant cost is always network I/O. CPU usage is negligible. Increasing `-w
 
 **`HTTP 401` in the `error` column**  
 → The API key is invalid or has been revoked. Verify your key in the [VirusTotal dashboard](https://www.virustotal.com/).
+
+**A hash shows `vt_verdict` = `Good` but `vt_malicious_count` > 0**  
+→ Expected when `vt_ms_signed` is `Yes`: the Microsoft-signed override replaced the vendor verdict. The original is preserved in `vt_vendor_verdict`.
+
+**A Microsoft binary was not overridden to `Good`**  
+→ Check `vt_signature_status` and `vt_signer`. The override needs `Signed` status and an exact leaf-signer match against `MS_SIGNER_ALLOWLIST`. If the leaf signer is a legitimate Microsoft name that is missing from the allowlist, add it.
 
 **All IOCs are skipped**  
 → Check that your input file is not using Windows line endings or a BOM. The file must be plain UTF-8 text, one IOC per line.
